@@ -19,14 +19,30 @@ class hole_houseController extends Controller
     {
         $search = trim($request->query('search', ''));
         $villageId = trim((string) $request->query('village_id', ''));
+        $hasExplicitYearParam = $request->has('year_id');
         $yearId = trim((string) $request->query('year_id', ''));
         $censusId = trim((string) $request->query('census_id', ''));
+        $sort = strtolower(trim((string) $request->query('sort', 'asc')));
+        if (! in_array($sort, ['asc', 'desc'], true)) {
+            $sort = 'asc';
+        }
 
         // If census_id is provided but not year_id, resolve year_id from that census
         if ($censusId !== '' && $yearId === '') {
             $matchedCensus = DB::table('census')->where('id', $censusId)->first();
             if ($matchedCensus) {
                 $yearId = (string) $matchedCensus->year_id;
+            }
+        }
+
+        // If no explicit year parameter was passed, use remembered session year or latest active year
+        if ($yearId === '' && ! $hasExplicitYearParam) {
+            $yearId = (string) session('selected_year_id', '');
+            if ($yearId === '') {
+                $latestActiveYear = DB::table('year')->where('is_active', true)->orderByDesc('year')->first();
+                if ($latestActiveYear) {
+                    $yearId = (string) $latestActiveYear->id;
+                }
             }
         }
 
@@ -39,6 +55,7 @@ class hole_houseController extends Controller
             if ($yearRecord) {
                 $yearId = (string) $yearRecord->id;
             }
+            session(['selected_year_id' => $yearId]);
         }
 
         // Get active years (including the selected year if inactive)
@@ -94,7 +111,10 @@ class hole_houseController extends Controller
         }
 
         $holeHouses = SchoolAccess::holeHousesQuery()
-            ->with(['village', 'families'])
+            ->with(['village', 'families', 'census.year'])
+            ->when($censusId !== '', function ($query) use ($censusId) {
+                $query->where('holehouse.census_id', $censusId);
+            })
             ->when($yearId !== '', function ($query) use ($yearCensusIds) {
                 $query->whereIn('holehouse.census_id', $yearCensusIds);
             })
@@ -113,20 +133,39 @@ class hole_houseController extends Controller
                         });
                 });
             })
-            ->orderByDesc('id')
+            ->orderBy('hole_number', $sort)
+            ->orderBy('id', $sort)
             ->get();
 
-        return view('hole_houses.index', compact('holeHouses', 'search', 'villages', 'villageId', 'years', 'yearId', 'censusId'));
+        return view('hole_houses.index', compact('holeHouses', 'search', 'villages', 'villageId', 'years', 'yearId', 'censusId', 'sort'));
     }
 
     /**
      * Show the form for creating a new resource.
      */
-    public function create()
+    public function create(Request $request)
     {
-        [$censuses, $villages] = $this->getLocationOptions();
+        $years = \App\Models\Year::where('is_active', true)->orderByDesc('year')->get();
+        $selectedYearId = trim((string) $request->query('year_id', session('selected_year_id', '')));
 
-        return view('hole_houses.create', compact('censuses', 'villages'));
+        if ($selectedYearId !== '') {
+            $yearRecord = $years->first(fn ($y) => (string) $y->id === $selectedYearId || (string) $y->year === $selectedYearId);
+            if ($yearRecord) {
+                $selectedYearId = (string) $yearRecord->id;
+            }
+        }
+
+        if ($selectedYearId === '' && $years->isNotEmpty()) {
+            $selectedYearId = (string) $years->first()->id;
+        }
+
+        if ($selectedYearId !== '') {
+            session(['selected_year_id' => $selectedYearId]);
+        }
+
+        [$censuses, $villages] = $this->getLocationOptions(null, $selectedYearId !== '' ? (int) $selectedYearId : null);
+
+        return view('hole_houses.create', compact('censuses', 'villages', 'years', 'selectedYearId'));
     }
 
     /**
@@ -198,7 +237,8 @@ class hole_houseController extends Controller
     public function edit(string $id)
     {
         $holeHouse = SchoolAccess::holeHousesQuery()->findOrFail($id);
-        [$censuses, $villages] = $this->getLocationOptions($holeHouse->census_id);
+        $targetYearId = DB::table('census')->where('id', $holeHouse->census_id)->value('year_id');
+        [$censuses, $villages] = $this->getLocationOptions($holeHouse->census_id, $targetYearId ? (int) $targetYearId : null);
 
         return view('hole_houses.edit', compact('holeHouse', 'censuses', 'villages'));
     }
@@ -241,18 +281,22 @@ class hole_houseController extends Controller
         return redirect()->route('hole_houses.index')->with('success', __('Hole House deleted successfully.'));
     }
 
-    private function getLocationOptions(?int $currentCensusId = null): array
+    private function getLocationOptions(?int $currentCensusId = null, ?int $targetYearId = null): array
     {
         $censuses = SchoolAccess::censusQuery()
             ->join('year', 'census.year_id', '=', 'year.id')
             ->leftJoin('commune', 'census.commune_id', '=', 'commune.id')
-            ->where(function ($query) use ($currentCensusId) {
-                $query->where('year.is_active', true);
+            ->where(function ($query) use ($currentCensusId, $targetYearId) {
+                if ($targetYearId) {
+                    $query->where('year.id', $targetYearId);
+                } else {
+                    $query->where('year.is_active', true);
+                }
                 if ($currentCensusId) {
                     $query->orWhere('census.id', $currentCensusId);
                 }
             })
-            ->select('census.id', 'census.commune_id', 'census.village_id', 'year.year', 'year.description as year_description', 'commune.name as commune_name')
+            ->select('census.id', 'census.year_id', 'census.commune_id', 'census.village_id', 'year.year', 'year.description as year_description', 'commune.name as commune_name')
             ->orderByDesc('year.year')
             ->orderBy('commune.name')
             ->get();

@@ -43,18 +43,35 @@
 		color: #e02424;
 		margin-left: 0.35rem;
 	}
+	.hole-house-member-age {
+		color: #4b5563;
+		margin-left: 0.35rem;
+		font-size: 0.88rem;
+		font-weight: 500;
+	}
 	.hole-house-card-footer {
-		padding: 0.4rem 1rem 0.75rem;
-		text-align: center;
+		padding: 0.4rem 0.85rem 0.75rem;
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 0.35rem;
 	}
 	.hole-house-card-footer a {
 		color: #3b5998;
 		font-style: italic;
 		text-decoration: none;
-		font-size: 0.92rem;
+		font-size: 0.88rem;
 	}
 	.hole-house-card-footer a:hover {
 		text-decoration: underline;
+	}
+	.hole-house-card-counts {
+		font-size: 0.82rem;
+		background: #f8f9fa;
+		border: 1px solid #e2e8f0;
+		border-radius: 6px;
+		padding: 0.15rem 0.45rem;
+		line-height: 1.3;
 	}
 </style>
 
@@ -68,6 +85,9 @@
 					@endif
 					@if ($search !== '')
 						<input type="hidden" name="search" value="{{ $search }}">
+					@endif
+					@if (($sort ?? 'asc') !== 'asc')
+						<input type="hidden" name="sort" value="{{ $sort }}">
 					@endif
 					<label for="census-filter" class="fw-semibold text-secondary mb-0 small">{{ __('Census') }}:</label>
 					<select
@@ -98,6 +118,12 @@
 					@if (($yearId ?? '') !== '')
 						<input type="hidden" name="year_id" value="{{ $yearId }}">
 					@endif
+					@if (($censusId ?? '') !== '')
+						<input type="hidden" name="census_id" value="{{ $censusId }}">
+					@endif
+					@if (($sort ?? 'asc') !== 'asc')
+						<input type="hidden" name="sort" value="{{ $sort }}">
+					@endif
 					<label for="village-filter" class="visually-hidden">{{ __('Select village') }}</label>
 					<select
 						id="village-filter"
@@ -118,6 +144,32 @@
 					<span class="text-secondary">{{ __('Amount of Hole Houses') }}:</span>
 					<strong class="text-primary fs-6">{{ method_exists($holeHouses, 'total') ? $holeHouses->total() : ($holeHouses?->count() ?? 0) }}</strong>
 				</div>
+				<form method="GET" action="{{ route('hole_houses.index') }}" class="m-0">
+					@if ($search !== '')
+						<input type="hidden" name="search" value="{{ $search }}">
+					@endif
+					@if (($yearId ?? '') !== '')
+						<input type="hidden" name="year_id" value="{{ $yearId }}">
+					@endif
+					@if (($villageId ?? '') !== '')
+						<input type="hidden" name="village_id" value="{{ $villageId }}">
+					@endif
+					@if (($censusId ?? '') !== '')
+						<input type="hidden" name="census_id" value="{{ $censusId }}">
+					@endif
+					<label for="sort-filter" class="visually-hidden">{{ __('Sort order') }}</label>
+					<select
+						id="sort-filter"
+						name="sort"
+						class="form-select"
+						style="min-width: 140px; height: 38px;"
+						onchange="this.form.submit()"
+						title="{{ __('Sort by house number') }}"
+					>
+						<option value="asc" @selected(($sort ?? 'asc') === 'asc')>{{ __('Ascending') }}</option>
+						<option value="desc" @selected(($sort ?? '') === 'desc')>{{ __('Descending') }}</option>
+					</select>
+				</form>
 			</div>
 			<div class="d-flex flex-wrap align-items-center gap-2">
 				<form method="GET" action="{{ route('hole_houses.index') }}" class="d-flex gap-2">
@@ -126,6 +178,12 @@
 					@endif
 					@if (($villageId ?? '') !== '')
 						<input type="hidden" name="village_id" value="{{ $villageId }}">
+					@endif
+					@if (($censusId ?? '') !== '')
+						<input type="hidden" name="census_id" value="{{ $censusId }}">
+					@endif
+					@if (($sort ?? 'asc') !== 'asc')
+						<input type="hidden" name="sort" value="{{ $sort }}">
 					@endif
 					<label for="house-search" class="visually-hidden">{{ __('Search by name, house number, or village') }}</label>
 					<input
@@ -137,7 +195,7 @@
 						placeholder="{{ __('Name, house number, or village') }}"
 					>
 					<button type="submit" class="btn btn-outline-primary">{{ __('Search') }}</button>
-					@if ($search !== '' || ($villageId ?? '') !== '' || ($yearId ?? '') !== '')
+					@if ($search !== '' || ($villageId ?? '') !== '' || ($yearId ?? '') !== '' || ($censusId ?? '') !== '' || ($sort ?? 'asc') !== 'asc')
 						<a href="{{ route('hole_houses.index') }}" class="btn btn-outline-secondary">{{ __('Clear') }}</a>
 					@endif
 				</form>
@@ -145,7 +203,7 @@
 					<button class="btn btn-outline-primary active" type="button" data-view="cards">{{ __('Cards') }}</button>
 					<button class="btn btn-outline-primary" type="button" data-view="list">{{ __('List') }}</button>
 				</div>
-				<a href="{{ route('hole_houses.create') }}" class="btn btn-primary">{{ __('Create Hole House') }}</a>
+				<a href="{{ route('hole_houses.create', array_filter(['year_id' => $yearId])) }}" class="btn btn-primary">{{ __('Create Hole House') }}</a>
 			</div>
 		</div>
 	</div>
@@ -155,8 +213,26 @@
 	@endif
 
 	@if (isset($holeHouses) && $holeHouses->count())
+		@php
+			$sortedHouses = $holeHouses->sort(function ($a, $b) use ($sort) {
+				$aNum = is_numeric($a->hole_number) ? (float) $a->hole_number : null;
+				$bNum = is_numeric($b->hole_number) ? (float) $b->hole_number : null;
+
+				if ($aNum !== null && $bNum !== null) {
+					$cmp = $aNum <=> $bNum;
+				} else {
+					$cmp = strnatcasecmp((string) $a->hole_number, (string) $b->hole_number);
+				}
+
+				if ($cmp === 0) {
+					$cmp = $a->id <=> $b->id;
+				}
+
+				return (($sort ?? 'asc') === 'desc') ? -$cmp : $cmp;
+			})->values();
+		@endphp
 		<div id="cardsView" class="row row-cols-1 row-cols-sm-2 row-cols-md-3 row-cols-lg-4 row-cols-xl-5 g-3">
-			@foreach ($holeHouses->sortBy('hole_number')->values() as $holeHouse)
+			@foreach ($sortedHouses as $holeHouse)
 				<div class="col">
 					<div class="hole-house-card h-100 d-flex flex-column">
 						<div class="hole-house-card-header">
@@ -170,6 +246,9 @@
 										<span class="hole-house-member-name">{{ $member->family_name }}</span>
 										@if ($member->relationship)
 											<span class="hole-house-member-relation">{{ $member->relationship }}</span>
+										@endif
+										@if ($member->age !== null)
+											<span class="hole-house-member-age">{{ $member->age }} {{ __('yrs') }}</span>
 										@endif
 									</div>
 								</div>
@@ -189,6 +268,16 @@
 							<a href="{{ route('hole_houses.show', $holeHouse->id) }}">
 								{{ __('View all members') }}
 							</a>
+							@php
+								$totalMembers = $holeHouse->families->count();
+								$femaleMembers = $holeHouse->families->filter(
+									fn ($m) => in_array(mb_strtolower(trim((string) $m->gender)), ['ស្រី', 'female', 'f'], true)
+								)->count();
+							@endphp
+							<span class="hole-house-card-counts text-nowrap" title="{{ __('Total / Female') }}">
+								<span class="text-secondary small">{{ __('Total / Female') }}:</span>
+								<strong class="text-dark">{{ $totalMembers }}</strong>/<strong class="text-danger">{{ $femaleMembers }}</strong>
+							</span>
 						</div>
 					</div>
 				</div>
@@ -222,7 +311,7 @@
 						</tr>
 					</thead>
 					<tbody>
-						@foreach ($holeHouses as $holeHouse)
+						@foreach ($sortedHouses as $holeHouse)
 							<tr>
 								@foreach ($holeHouse->getAttributes() as $column => $value)
 									@if ($column !== 'census_id')

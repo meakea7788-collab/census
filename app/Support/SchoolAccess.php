@@ -292,8 +292,145 @@ class SchoolAccess
     }
 
     /**
-     * Carry over census records (and keep all hole house & family data)
+     * Deep copy / clone hole houses and their family members from a source census
+     * to a target census without modifying or deleting the source census records.
+     */
+    public static function cloneHousesAndFamilies(int $sourceCensusId, int $targetCensusId): void
+    {
+        if ($sourceCensusId === $targetCensusId) {
+            return;
+        }
+
+        $sourceHouses = DB::table('holehouse')
+            ->where('census_id', $sourceCensusId)
+            ->orderBy('hole_number')
+            ->get();
+
+        foreach ($sourceHouses as $sourceHouse) {
+            // Check if house with this hole_number already exists in the target census
+            $targetHouse = DB::table('holehouse')
+                ->where('census_id', $targetCensusId)
+                ->where('hole_number', $sourceHouse->hole_number)
+                ->first();
+
+            if (! $targetHouse) {
+                $targetHouseId = DB::table('holehouse')->insertGetId([
+                    'census_id' => $targetCensusId,
+                    'hole_number' => $sourceHouse->hole_number,
+                    'leader_family_name' => $sourceHouse->leader_family_name,
+                    'phone_number' => $sourceHouse->phone_number,
+                    'address' => $sourceHouse->address,
+                    'village_id' => $sourceHouse->village_id,
+                    'status' => $sourceHouse->status,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+            } else {
+                $targetHouseId = $targetHouse->id;
+            }
+
+            // Copy families for this house
+            $sourceFamilies = DB::table('family')
+                ->where('holehouse_id', $sourceHouse->id)
+                ->get();
+
+            foreach ($sourceFamilies as $fam) {
+                $familyExists = DB::table('family')
+                    ->where('holehouse_id', $targetHouseId)
+                    ->where('family_name', $fam->family_name)
+                    ->where('gender', $fam->gender)
+                    ->where('date_of_birth', $fam->date_of_birth)
+                    ->exists();
+
+                if (! $familyExists) {
+                    DB::table('family')->insert([
+                        'holehouse_id' => $targetHouseId,
+                        'family_name' => $fam->family_name,
+                        'gender' => $fam->gender,
+                        'date_of_birth' => $fam->date_of_birth,
+                        'relationship' => $fam->relationship,
+                        'job' => $fam->job,
+                        'moved_to_address' => $fam->moved_to_address,
+                        'is_deceased' => (bool) $fam->is_deceased,
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ]);
+                }
+            }
+        }
+    }
+
+    /**
+     * Ensure historical censuses retain their houses if houses were previously
+     * transferred away instead of cloned.
+     */
+    public static function syncCensusHousesIntegrity(): void
+    {
+        $censuses = DB::table('census')
+            ->join('year', 'census.year_id', '=', 'year.id')
+            ->select('census.id', 'census.school_id', 'census.village_id', 'census.year_id', 'year.year')
+            ->orderBy('year.year')
+            ->orderBy('census.id')
+            ->get();
+
+        $byVillage = $censuses->groupBy(fn ($c) => $c->school_id . ':' . $c->village_id);
+
+        foreach ($byVillage as $villageCensuses) {
+            $sorted = $villageCensuses->sortBy('year')->values();
+            if ($sorted->count() < 2) {
+                continue;
+            }
+
+            for ($i = 0; $i < $sorted->count() - 1; $i++) {
+                $olderCensus = $sorted[$i];
+                $newerCensus = $sorted[$i + 1];
+
+                $olderHouses = DB::table('holehouse')->where('census_id', $olderCensus->id)->get();
+                $newerHouses = DB::table('holehouse')->where('census_id', $newerCensus->id)->orderBy('hole_number')->get();
+
+                // If older census lost its houses because they were moved to the newer census:
+                if ($olderHouses->isEmpty() && $newerHouses->isNotEmpty()) {
+                    // Restore to older census: take the first house (the original house prior to new additions)
+                    $housesToRestore = $newerHouses->count() > 1 ? $newerHouses->take(1) : $newerHouses;
+
+                    foreach ($housesToRestore as $h) {
+                        $restoredHouseId = DB::table('holehouse')->insertGetId([
+                            'census_id' => $olderCensus->id,
+                            'hole_number' => $h->hole_number,
+                            'leader_family_name' => $h->leader_family_name,
+                            'phone_number' => $h->phone_number,
+                            'address' => $h->address,
+                            'village_id' => $h->village_id,
+                            'status' => $h->status,
+                            'created_at' => $h->created_at,
+                            'updated_at' => $h->updated_at,
+                        ]);
+
+                        $families = DB::table('family')->where('holehouse_id', $h->id)->get();
+                        foreach ($families as $f) {
+                            DB::table('family')->insert([
+                                'holehouse_id' => $restoredHouseId,
+                                'family_name' => $f->family_name,
+                                'gender' => $f->gender,
+                                'date_of_birth' => $f->date_of_birth,
+                                'relationship' => $f->relationship,
+                                'job' => $f->job,
+                                'moved_to_address' => $f->moved_to_address,
+                                'is_deceased' => (bool) $f->is_deceased,
+                                'created_at' => $f->created_at,
+                                'updated_at' => $f->updated_at,
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Carry over census records (and clone all hole house & family data)
      * from previous years into the target year.
+     * Preserves original census records, hole houses, and family members.
      */
     public static function carryOverCensusDataToYear(int $targetYearId, ?int $schoolId = null): int
     {
@@ -311,8 +448,6 @@ class SchoolAccess
         $count = 0;
 
         DB::transaction(function () use ($latestPerVillage, $targetYearId, &$count) {
-            $oldToNewCensusIds = [];
-
             foreach ($latestPerVillage as $oldCensus) {
                 $existingTargetCensus = DB::table('census')
                     ->where('year_id', $targetYearId)
@@ -354,32 +489,9 @@ class SchoolAccess
                     $count++;
                 }
 
-                $oldToNewCensusIds[$oldCensus->id] = $newCensusId;
-
-                $allSchoolCensusIds = DB::table('census')
-                    ->where('school_id', $oldCensus->school_id)
-                    ->pluck('id')
-                    ->all();
-
-                if (! empty($allSchoolCensusIds)) {
-                    DB::table('holehouse')
-                        ->whereIn('census_id', $allSchoolCensusIds)
-                        ->where('village_id', $oldCensus->village_id)
-                        ->update([
-                            'census_id' => $newCensusId,
-                            'updated_at' => now(),
-                        ]);
-                }
-            }
-
-            // Also carry over any remaining houses attached to old censuses (e.g. sibling villages in same commune)
-            foreach ($oldToNewCensusIds as $oldId => $newId) {
-                DB::table('holehouse')
-                    ->where('census_id', $oldId)
-                    ->update([
-                        'census_id' => $newId,
-                        'updated_at' => now(),
-                    ]);
+                // Deep copy / clone houses and families from old census to target census.
+                // NEVER UPDATE OR MOVE EXISTING HOUSES - CLONE THEM INSTEAD!
+                self::cloneHousesAndFamilies($oldCensus->id, $newCensusId);
             }
         });
 

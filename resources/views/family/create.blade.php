@@ -7,8 +7,25 @@
 	<div class="row justify-content-center">
 		<div class="col-lg-8">
 			<div class="card border-0 shadow-sm">
-				<div class="card-header bg-white py-3">
+				<div class="card-header bg-white py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
 					<h1 class="h4 mb-0">{{ __('Add Family Member') }}</h1>
+					@if (! $selectedHoleHouse && isset($years) && $years->isNotEmpty())
+						<div class="d-flex align-items-center gap-2">
+							<label for="family-create-year" class="fw-semibold text-secondary mb-0 small">{{ __('Census Year') }}:</label>
+							<select
+								id="family-create-year"
+								class="form-select form-select-sm"
+								style="min-width: 140px;"
+								onchange="window.location.href='{{ route('family.create') }}?year_id=' + this.value"
+							>
+								@foreach ($years as $y)
+									<option value="{{ $y->id }}" @selected((string) ($selectedYearId ?? '') === (string) $y->id)>
+										{{ $y->year }}
+									</option>
+								@endforeach
+							</select>
+						</div>
+					@endif
 				</div>
 				<div class="card-body p-4">
 					@if ($errors->any())
@@ -39,14 +56,14 @@
 									<option value="">{{ __('Select a house') }}</option>
 									@foreach ($holeHouses as $holeHouse)
 										<option value="{{ $holeHouse->id }}" @selected((string) old('holehouse_id') === (string) $holeHouse->id)>
-											{{ __('House #:number', ['number' => $holeHouse->hole_number]) }} — {{ $holeHouse->leader_family_name }}
+											{{ __('House #:number', ['number' => $holeHouse->hole_number]) }} — {{ $holeHouse->leader_family_name }}{{ $holeHouse->village?->name ? ' (' . $holeHouse->village->name . ')' : '' }}
 										</option>
 									@endforeach
 								</select>
 							@endif
 							@error('holehouse_id')<div class="invalid-feedback">{{ $message }}</div>@enderror
 							@if ($holeHouses->isEmpty())
-								<div class="form-text">{{ __('No houses are available yet.') }} <a href="{{ route('hole_houses.create') }}">{{ __('Create a house') }}</a></div>
+								<div class="form-text">{{ __('No houses are available for this year yet.') }} <a href="{{ route('hole_houses.create', array_filter(['year_id' => $selectedYearId ?? null])) }}">{{ __('Create a house') }}</a></div>
 							@endif
 						</div>
 

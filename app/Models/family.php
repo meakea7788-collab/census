@@ -29,4 +29,23 @@ class family extends Model
         return $this->belongsTo(hole_house::class, 'holehouse_id');
     }
 
+    public function getAgeAttribute(): ?int
+    {
+        if (empty($this->date_of_birth)) {
+            return null;
+        }
+
+        try {
+            $dob = \Carbon\Carbon::parse($this->date_of_birth);
+            $censusYear = $this->holehouse?->census?->year?->year;
+            if ($censusYear && is_numeric($censusYear)) {
+                $refDate = \Carbon\Carbon::createFromDate((int) $censusYear, 12, 31);
+                return max(0, (int) $dob->diffInYears($refDate));
+            }
+            return max(0, (int) $dob->age);
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
 }

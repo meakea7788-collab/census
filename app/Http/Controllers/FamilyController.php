@@ -15,9 +15,113 @@ class FamilyController extends Controller
     public function index(Request $request)
     {
         $search = trim((string) $request->query('search', ''));
+        $hasExplicitYearParam = $request->has('year_id');
+        $yearId = trim((string) $request->query('year_id', ''));
+
+        // If no explicit year parameter was passed, use remembered session year or latest active year
+        if ($yearId === '' && ! $hasExplicitYearParam) {
+            $yearId = (string) session('selected_year_id', '');
+            if ($yearId === '') {
+                $latestActiveYear = \App\Models\Year::where('is_active', true)->orderByDesc('year')->first();
+                if ($latestActiveYear) {
+                    $yearId = (string) $latestActiveYear->id;
+                }
+            }
+        }
+
+        // Normalize yearId if passed as a 4-digit year number
+        if ($yearId !== '') {
+            $yearRecord = \App\Models\Year::where('id', $yearId)->orWhere('year', $yearId)->first();
+            if ($yearRecord) {
+                $yearId = (string) $yearRecord->id;
+            }
+            session(['selected_year_id' => $yearId]);
+        }
+
+        $years = \App\Models\Year::where('is_active', true)->orderByDesc('year')->get();
+
+        // Accessible villages for filtering
+        $villages = SchoolAccess::accessibleVillages();
+        if ($yearId !== '') {
+            $yearCensusIds = SchoolAccess::censusQuery()
+                ->where('census.year_id', $yearId)
+                ->pluck('census.id')
+                ->all();
+
+            if (! empty($yearCensusIds)) {
+                $communeIds = \Illuminate\Support\Facades\DB::table('census')
+                    ->whereIn('id', $yearCensusIds)
+                    ->pluck('commune_id')
+                    ->filter()
+                    ->unique()
+                    ->all();
+
+                $villageIds = \Illuminate\Support\Facades\DB::table('census')
+                    ->whereIn('id', $yearCensusIds)
+                    ->whereNotNull('village_id')
+                    ->pluck('village_id')
+                    ->merge(
+                        \Illuminate\Support\Facades\DB::table('holehouse')
+                            ->whereIn('census_id', $yearCensusIds)
+                            ->whereNotNull('village_id')
+                            ->pluck('village_id')
+                    )
+                    ->filter()
+                    ->unique()
+                    ->all();
+
+                if (! empty($villageIds)) {
+                    $yearVillages = $villages->whereIn('id', $villageIds)->values();
+                    if ($yearVillages->isNotEmpty()) {
+                        $villages = $yearVillages;
+                    }
+                } elseif (! empty($communeIds)) {
+                    $communeVillageIds = \Illuminate\Support\Facades\DB::table('village')
+                        ->whereIn('commune_id', $communeIds)
+                        ->pluck('id');
+                    $communeVillages = $villages->whereIn('id', $communeVillageIds)->values();
+                    if ($communeVillages->isNotEmpty()) {
+                        $villages = $communeVillages;
+                    }
+                }
+            }
+        }
+
+        if ($villages->isEmpty()) {
+            $villages = \App\Models\village::orderBy('name')->get(['id', 'name']);
+        }
+
+        // Selected villages filter (supports multiple checkboxes)
+        $selectedVillageIds = $request->query('village_ids', []);
+        if (! is_array($selectedVillageIds)) {
+            $selectedVillageIds = $selectedVillageIds !== '' ? [$selectedVillageIds] : [];
+        }
+        if ($request->filled('village_id')) {
+            $selectedVillageIds[] = (string) $request->query('village_id');
+        }
+        $selectedVillageIds = array_values(array_unique(array_filter(array_map('strval', $selectedVillageIds))));
+
+        $validVillageIds = $villages->pluck('id')->map(fn ($id) => (string) $id)->all();
+        $selectedVillageIds = array_values(array_intersect($selectedVillageIds, $validVillageIds));
+
+        $isFilteredByVillage = ! empty($selectedVillageIds) && count($selectedVillageIds) < $villages->count();
 
         $families = $this->familiesQuery()
-            ->with(['holehouse.village', 'holehouse.census.village'])
+            ->with(['holehouse.village', 'holehouse.census.village', 'holehouse.census.year'])
+            ->when($yearId !== '', function ($query) use ($yearId) {
+                $query->whereHas('holehouse.census', fn ($cq) => $cq->where('year_id', $yearId));
+            })
+            ->when($isFilteredByVillage, function ($query) use ($selectedVillageIds) {
+                $query->whereHas('holehouse', function ($houseQuery) use ($selectedVillageIds) {
+                    $houseQuery->where(function ($hq) use ($selectedVillageIds) {
+                        $hq->whereIn('holehouse.village_id', $selectedVillageIds)
+                            ->orWhere(function ($cq) use ($selectedVillageIds) {
+                                $cq->whereNull('holehouse.village_id')
+                                    ->whereHas('census', fn ($censusQ) => $censusQ->whereIn('census.village_id', $selectedVillageIds));
+                            });
+                    });
+                });
+            })
             ->when($search !== '', function ($query) use ($search) {
                 $query->where(function ($query) use ($search) {
                     $query->where('family_name', 'like', '%' . $search . '%')
@@ -36,7 +140,7 @@ class FamilyController extends Controller
             ->latest()
             ->get();
 
-        return view('family.index', compact('families', 'search'));
+        return view('family.index', compact('families', 'search', 'years', 'yearId', 'villages', 'selectedVillageIds'));
     }
 
     /**
@@ -44,12 +148,37 @@ class FamilyController extends Controller
      */
     public function create(Request $request)
     {
-        $holeHouses = $this->holeHousesQuery()->orderBy('hole_number')->get();
+        $years = \App\Models\Year::where('is_active', true)->orderByDesc('year')->get();
+        $selectedYearId = trim((string) $request->query('year_id', session('selected_year_id', '')));
+
+        if ($selectedYearId !== '') {
+            $yearRecord = $years->first(fn ($y) => (string) $y->id === $selectedYearId || (string) $y->year === $selectedYearId);
+            if ($yearRecord) {
+                $selectedYearId = (string) $yearRecord->id;
+            }
+        }
+
+        if ($selectedYearId === '' && $years->isNotEmpty()) {
+            $selectedYearId = (string) $years->first()->id;
+        }
+
+        if ($selectedYearId !== '') {
+            session(['selected_year_id' => $selectedYearId]);
+        }
+
         $selectedHoleHouse = $request->filled('holehouse_id')
-            ? $this->holeHousesQuery()->findOrFail($request->query('holehouse_id'))
+            ? $this->holeHousesQuery()->with(['census.year', 'village'])->findOrFail($request->query('holehouse_id'))
             : null;
 
-        return view('family.create', compact('holeHouses', 'selectedHoleHouse'));
+        $holeHouses = $this->holeHousesQuery()
+            ->with(['census.year', 'village'])
+            ->when($selectedYearId !== '' && ! $selectedHoleHouse, function ($query) use ($selectedYearId) {
+                $query->whereHas('census', fn ($cq) => $cq->where('year_id', $selectedYearId));
+            })
+            ->orderBy('hole_number')
+            ->get();
+
+        return view('family.create', compact('holeHouses', 'selectedHoleHouse', 'years', 'selectedYearId'));
     }
 
     /**
@@ -87,8 +216,16 @@ class FamilyController extends Controller
      */
     public function edit(string $id)
     {
-        $family = $this->familiesQuery()->findOrFail($id);
-        $holeHouses = $this->holeHousesQuery()->orderBy('hole_number')->get();
+        $family = $this->familiesQuery()->with('holehouse.census')->findOrFail($id);
+        $targetYearId = $family->holehouse?->census?->year_id;
+
+        $holeHouses = $this->holeHousesQuery()
+            ->with(['census.year', 'village'])
+            ->when($targetYearId, function ($query) use ($targetYearId) {
+                $query->whereHas('census', fn ($cq) => $cq->where('year_id', $targetYearId));
+            })
+            ->orderBy('hole_number')
+            ->get();
 
         return view('family.edit', compact('family', 'holeHouses'));
     }

@@ -12,8 +12,14 @@ Route::get('/', function () {
     return view('welcome-page');
 })->name('welcome');
 
-Route::get('/login', function () {
-    return view('auth.login');
+Route::get('/login', function (Request $request) {
+    if (Auth::check()) {
+        return redirect()->intended(route('home'));
+    }
+
+    $rememberedEmail = $request->cookie('remembered_email', '');
+
+    return view('auth.login', compact('rememberedEmail'));
 })->name('login');
 
 Route::post('/login', function (Request $request) {
@@ -24,11 +30,20 @@ Route::post('/login', function (Request $request) {
 
     $credentials = $request->only('email', 'password');
     $credentials['is_active'] = true;
+    $remember = $request->boolean('remember');
 
-    if (Auth::attempt($credentials, $request->boolean('remember'))) {
+    if (Auth::attempt($credentials, $remember)) {
         $request->session()->regenerate();
 
-        return redirect()->intended(route('home'))->with('status', __('Login successful!'));
+        $response = redirect()->intended(route('home'))->with('status', __('Login successful!'));
+
+        if ($remember) {
+            $response->cookie('remembered_email', (string) $request->input('email'), 60 * 24 * 30);
+        } else {
+            $response->withoutCookie('remembered_email');
+        }
+
+        return $response;
     }
 
     return back()->withErrors([
@@ -55,14 +70,50 @@ Route::post('/language', function (Request $request) {
 
 // Routes accessible to all authenticated users (Normal User, Admin, Superadmin)
 Route::middleware('auth')->group(function () {
-    Route::get('/home', function () {
-        $holeHousesCount = SchoolAccess::holeHousesQuery()->count();
-        $familiesCount = SchoolAccess::familiesQuery()->count();
+    Route::get('/home', function (Request $request) {
+        $years = \App\Models\Year::orderByDesc('year')->get();
+
+        // Check if reset was requested
+        if ($request->has('reset_years')) {
+            $request->session()->forget('dashboard_year_ids');
+            return redirect()->route('home');
+        }
+
+        // Determine selected years from request or session
+        if ($request->has('year_ids')) {
+            $rawYears = $request->input('year_ids');
+            $selectedYearIds = is_array($rawYears)
+                ? array_values(array_filter(array_map('strval', $rawYears)))
+                : array_values(array_filter(explode(',', (string) $rawYears)));
+            session(['dashboard_year_ids' => $selectedYearIds]);
+        } else {
+            $sessionYears = session('dashboard_year_ids');
+            if (is_array($sessionYears) && ! empty($sessionYears)) {
+                $selectedYearIds = array_values(array_filter(array_map('strval', $sessionYears)));
+            } else {
+                // Default: latest active year (or first available year)
+                $latestActiveYear = $years->where('is_active', true)->first() ?? $years->first();
+                $selectedYearIds = $latestActiveYear ? [(string) $latestActiveYear->id] : [];
+            }
+        }
+
+        $hasYearFilter = ! empty($selectedYearIds);
+        $yearCensusIds = [];
+        if ($hasYearFilter) {
+            $yearCensusIds = SchoolAccess::censusQuery()
+                ->whereIn('census.year_id', $selectedYearIds)
+                ->pluck('census.id')
+                ->all();
+        }
+
+        $baseHoleHouses = SchoolAccess::holeHousesQuery()
+            ->when($hasYearFilter, fn ($q) => $q->whereIn('holehouse.census_id', $yearCensusIds));
+
+        $holeHousesCount = (clone $baseHoleHouses)->count();
+        $holeHouses = (clone $baseHoleHouses)->with(['families', 'census.year'])->get();
+        $familiesCount = $holeHouses->flatMap->families->count();
 
         $villages = SchoolAccess::accessibleVillages();
-        $holeHouses = SchoolAccess::holeHousesQuery()
-            ->with(['families', 'census'])
-            ->get();
 
         $villageStats = $villages->map(function ($village) use ($holeHouses) {
             $villageHouses = $holeHouses->filter(
@@ -89,6 +140,17 @@ Route::middleware('auth')->group(function () {
             $deceasedMembers = $families->filter(
                 fn ($member) => (bool) $member->is_deceased
             )->count();
+            $bornMembers = $families->filter(function ($member) {
+                if (empty($member->date_of_birth) || $member->is_deceased) {
+                    return false;
+                }
+                try {
+                    $dob = \Carbon\Carbon::parse($member->date_of_birth);
+                    return $dob->diffInYears(now()) < 1 || (int) $dob->year === (int) now()->year;
+                } catch (\Throwable $e) {
+                    return false;
+                }
+            })->count();
 
             return (object) [
                 'id' => $village->id,
@@ -101,10 +163,49 @@ Route::middleware('auth')->group(function () {
                 'male_members' => $maleMembers,
                 'moved_members' => $movedMembers,
                 'deceased_members' => $deceasedMembers,
+                'born_members' => $bornMembers,
             ];
         });
 
-        return view('dashboard', compact('holeHousesCount', 'familiesCount', 'villageStats'));
+        $allFamilies = SchoolAccess::familiesQuery()
+            ->when($hasYearFilter, fn ($q) => $q->whereHas('holehouse', fn ($hq) => $hq->whereIn('census_id', $yearCensusIds)))
+            ->with(['holehouse.village', 'holehouse.census.village', 'holehouse.census.year'])
+            ->latest('id')
+            ->get();
+
+        $bornMembersList = $allFamilies->filter(function ($m) {
+            if (empty($m->date_of_birth) || $m->is_deceased) {
+                return false;
+            }
+            try {
+                $dob = \Carbon\Carbon::parse($m->date_of_birth);
+                return $dob->diffInYears(now()) < 1 || (int) $dob->year === (int) now()->year;
+            } catch (\Throwable $e) {
+                return false;
+            }
+        })->values();
+
+        $deceasedMembersList = $allFamilies->filter(fn ($m) => (bool) $m->is_deceased)->values();
+        $movedMembersList = $allFamilies->filter(fn ($m) => ! empty($m->moved_to_address) && ! $m->is_deceased)->values();
+        $recentlyAddedList = $allFamilies->take(10)->values();
+
+        $holeHousesList = (clone $baseHoleHouses)
+            ->with(['village', 'census.village', 'families'])
+            ->latest('id')
+            ->get();
+
+        return view('dashboard', compact(
+            'holeHousesCount',
+            'familiesCount',
+            'villageStats',
+            'bornMembersList',
+            'deceasedMembersList',
+            'movedMembersList',
+            'recentlyAddedList',
+            'holeHousesList',
+            'years',
+            'selectedYearIds'
+        ));
     })->name('home');
 
     Route::get('/profile', function () {
@@ -139,6 +240,9 @@ Route::middleware('auth')->group(function () {
     Route::get('/family/{family}/move', [\App\Http\Controllers\FamilyController::class, 'editMoveAddress'])->name('family.move.edit');
     Route::put('/family/{family}/move', [\App\Http\Controllers\FamilyController::class, 'updateMoveAddress'])->name('family.move.update');
     Route::post('/family/{family}/mark-deceased', [\App\Http\Controllers\FamilyController::class, 'markDeceased'])->name('family.mark-deceased');
+
+    // Report routes
+    Route::get('/reports/age-by-village', [\App\Http\Controllers\ReportController::class, 'ageByVillage'])->name('reports.age-by-village');
 });
 
 // Administrative routes (SuperAdmin and Admin only)

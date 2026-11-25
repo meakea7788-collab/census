@@ -12,9 +12,28 @@
 
 <div class="container house-form">
 	<div class="card">
-		<div class="card-header">
-			<h1 class="h4 mb-1">{{ __('Register a Hole House') }}</h1>
-			<p class="text-muted mb-0">{{ __('Enter the house and household details below.') }}</p>
+		<div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+			<div>
+				<h1 class="h4 mb-1">{{ __('Register a Hole House') }}</h1>
+				<p class="text-muted mb-0">{{ __('Enter the house and household details below.') }}</p>
+			</div>
+			@if (isset($years) && $years->isNotEmpty())
+				<div class="d-flex align-items-center gap-2">
+					<label for="create-year-filter" class="fw-semibold text-secondary mb-0 small">{{ __('Census Year') }}:</label>
+					<select
+						id="create-year-filter"
+						class="form-select form-select-sm"
+						style="min-width: 140px;"
+						onchange="window.location.href='{{ route('hole_houses.create') }}?year_id=' + this.value"
+					>
+						@foreach ($years as $y)
+							<option value="{{ $y->id }}" @selected((string) ($selectedYearId ?? '') === (string) $y->id)>
+								{{ $y->year }}
+							</option>
+						@endforeach
+					</select>
+				</div>
+			@endif
 		</div>
 		<div class="card-body">
 			@if ($errors->any())

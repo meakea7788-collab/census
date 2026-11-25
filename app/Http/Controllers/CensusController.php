@@ -23,6 +23,8 @@ class CensusController extends Controller
      */
     public function index(Request $request)
     {
+        SchoolAccess::syncCensusHousesIntegrity();
+
         $schoolId = SchoolAccess::schoolId();
         $yearId = trim((string) $request->query('year_id', ''));
         $years = Year::orderByDesc('year')->get();
@@ -59,23 +61,168 @@ class CensusController extends Controller
             ->get()
             ->groupBy('census_id');
 
-        $houseCountsByVillage = DB::table('holehouse')
-            ->join('census', 'holehouse.census_id', '=', 'census.id')
-            ->when($schoolId !== null, fn ($query) => $query->where('census.school_id', $schoolId))
-            ->select('census.school_id', 'holehouse.village_id', DB::raw('COUNT(holehouse.id) as houses_count'))
-            ->groupBy('census.school_id', 'holehouse.village_id')
-            ->get()
-            ->keyBy(fn ($row) => $row->school_id . ':' . $row->village_id);
+        $houseCountsByCensus = DB::table('holehouse')
+            ->select('census_id', DB::raw('COUNT(id) as houses_count'))
+            ->whereNotNull('census_id')
+            ->groupBy('census_id')
+            ->pluck('houses_count', 'census_id');
 
-        $censusRecords->each(function ($record) use ($teacherNames, $houseCountsByVillage) {
+        $censusRecords->each(function ($record) use ($teacherNames, $houseCountsByCensus) {
             $record->teacher_name = ($teacherNames->get($record->id) ?? collect())
                 ->pluck('name')
                 ->implode(', ');
             $record->name = $record->name ?? ($record->group_school_name ? $record->group_school_name . ' — ' . $record->village_name : ($record->village_name ?? $record->school_name ?? __('Census')));
-            $record->houses_count = $houseCountsByVillage->get($record->school_id . ':' . $record->village_id)->houses_count ?? 0;
+            $record->houses_count = (int) ($houseCountsByCensus->get($record->id) ?? 0);
         });
 
-        return view('census.index', compact('censusRecords', 'years', 'activeYears', 'yearId'));
+        // Compute age statistics table matching the Ministry of Education census report
+        $ageHeadersPart1 = [
+            'under_1' => __('Under 1 yr'),
+            '1' => __('1 yr'),
+            '2' => __('2 yrs'),
+            '3' => __('3 yrs'),
+            '4' => __('4 yrs'),
+            '5' => __('5 yrs'),
+            '6' => __('6 yrs'),
+            '7' => __('7 yrs'),
+            '8' => __('8 yrs'),
+            '9' => __('9 yrs'),
+            '10' => __('10 yrs'),
+            '11' => __('11 yrs'),
+            '12' => __('12 yrs'),
+        ];
+
+        $ageHeadersPart2 = [
+            '13' => __('13 yrs'),
+            '14' => __('14 yrs'),
+            '15' => __('15 yrs'),
+            '16' => __('16 yrs'),
+            '17' => __('17 yrs'),
+            '18' => __('18 yrs'),
+            '19_24' => __('19-24 yrs'),
+            '25_59' => __('25-59 yrs'),
+            '60_plus' => __('60+ yrs'),
+        ];
+
+        $censusIds = $censusRecords->pluck('id')->all();
+
+        $allHoleHouses = DB::table('holehouse')
+            ->whereIn('census_id', $censusIds)
+            ->select('id', 'census_id', 'village_id')
+            ->get();
+
+        $allHouseIds = $allHoleHouses->pluck('id')->all();
+
+        $allFamilies = DB::table('family')
+            ->whereIn('holehouse_id', $allHouseIds)
+            ->where('is_deceased', false)
+            ->select('id', 'holehouse_id', 'gender', 'date_of_birth')
+            ->get()
+            ->groupBy('holehouse_id');
+
+        $ageStats = [];
+        $grandTotal = [
+            'family_count' => 0,
+            'total' => ['total' => 0, 'female' => 0],
+        ];
+        foreach (array_keys($ageHeadersPart1) as $k) {
+            $grandTotal[$k] = ['total' => 0, 'female' => 0];
+        }
+        foreach (array_keys($ageHeadersPart2) as $k) {
+            $grandTotal[$k] = ['total' => 0, 'female' => 0];
+        }
+
+        foreach ($censusRecords as $record) {
+            $villageHouses = $allHoleHouses->where('census_id', $record->id);
+            $villageMembers = $villageHouses->flatMap(fn ($h) => $allFamilies->get($h->id) ?? collect());
+            $familyCount = $villageHouses->count();
+
+            $refYear = (int) ($record->year ?? now()->year);
+            $refDate = \Carbon\Carbon::createFromDate($refYear, 12, 31);
+
+            $rowStats = [
+                'village_name' => $record->village_name ?? $record->name ?? '-',
+                'year' => $record->year,
+                'family_count' => $familyCount,
+                'total' => ['total' => 0, 'female' => 0],
+            ];
+
+            foreach (array_keys($ageHeadersPart1) as $k) {
+                $rowStats[$k] = ['total' => 0, 'female' => 0];
+            }
+            foreach (array_keys($ageHeadersPart2) as $k) {
+                $rowStats[$k] = ['total' => 0, 'female' => 0];
+            }
+
+            foreach ($villageMembers as $member) {
+                $isFemale = in_array(mb_strtolower(trim((string) $member->gender)), ['ស្រី', 'female', 'f'], true);
+
+                $age = null;
+                if (! empty($member->date_of_birth)) {
+                    try {
+                        $dob = \Carbon\Carbon::parse($member->date_of_birth);
+                        $age = (int) $dob->diffInYears($refDate);
+                        if ($age < 0) {
+                            $age = 0;
+                        }
+                    } catch (\Throwable $e) {
+                        $age = null;
+                    }
+                }
+
+                $key = null;
+                if ($age !== null) {
+                    if ($age < 1) {
+                        $key = 'under_1';
+                    } elseif ($age <= 18) {
+                        $key = (string) $age;
+                    } elseif ($age <= 24) {
+                        $key = '19_24';
+                    } elseif ($age <= 59) {
+                        $key = '25_59';
+                    } else {
+                        $key = '60_plus';
+                    }
+                }
+
+                if ($key && isset($rowStats[$key])) {
+                    $rowStats[$key]['total']++;
+                    $grandTotal[$key]['total']++;
+                    if ($isFemale) {
+                        $rowStats[$key]['female']++;
+                        $grandTotal[$key]['female']++;
+                    }
+                }
+
+                $rowStats['total']['total']++;
+                $grandTotal['total']['total']++;
+                if ($isFemale) {
+                    $rowStats['total']['female']++;
+                    $grandTotal['total']['female']++;
+                }
+            }
+
+            $grandTotal['family_count'] += $familyCount;
+            $ageStats[] = $rowStats;
+        }
+
+        $schoolInfo = $schoolId ? DB::table('schools')
+            ->leftJoin('group_schools', 'schools.group_school_id', '=', 'group_schools.id')
+            ->where('schools.id', $schoolId)
+            ->select('schools.name as school_name', 'schools.address as school_address', 'schools.village as school_village', 'group_schools.name as group_school_name')
+            ->first() : null;
+
+        return view('census.index', compact(
+            'censusRecords',
+            'years',
+            'activeYears',
+            'yearId',
+            'ageStats',
+            'grandTotal',
+            'ageHeadersPart1',
+            'ageHeadersPart2',
+            'schoolInfo'
+        ));
     }
 
     public function carryOver(Request $request)
@@ -234,21 +381,19 @@ class CensusController extends Controller
                 'updated_at' => now(),
             ], array_unique($teacherIds)));
 
-            // Keep existing hole houses and family members for this school + village in the new census
-            $schoolCensusIds = DB::table('census')
-                ->where('school_id', $data['school_id'])
-                ->where('id', '!=', $censusId)
-                ->pluck('id')
-                ->all();
+            // Clone houses and families from latest prior census to this new census (do not steal or move existing houses)
+            $latestPriorCensus = DB::table('census')
+                ->join('year', 'census.year_id', '=', 'year.id')
+                ->where('census.school_id', $data['school_id'])
+                ->where('census.village_id', $data['village_id'])
+                ->where('census.id', '!=', $censusId)
+                ->orderByDesc('year.year')
+                ->orderByDesc('census.id')
+                ->select('census.id')
+                ->first();
 
-            if (! empty($schoolCensusIds)) {
-                DB::table('holehouse')
-                    ->whereIn('census_id', $schoolCensusIds)
-                    ->where('village_id', $data['village_id'])
-                    ->update([
-                        'census_id' => $censusId,
-                        'updated_at' => now(),
-                    ]);
+            if ($latestPriorCensus) {
+                SchoolAccess::cloneHousesAndFamilies($latestPriorCensus->id, $censusId);
             }
         });
         return redirect()->route('census.index')->with('status', __('Census created successfully!'));
@@ -504,21 +649,10 @@ class CensusController extends Controller
         abort_unless($targetCensus !== null, 404);
 
         DB::transaction(function () use ($id, $schoolId, $targetCensus) {
-            $fallbackCensusId = DB::table('census')
-                ->where('school_id', $targetCensus->school_id)
-                ->where('id', '!=', $id)
-                ->orderByRaw('CASE WHEN village_id = ? THEN 0 ELSE 1 END', [$targetCensus->village_id])
-                ->orderByDesc('year_id')
-                ->orderByDesc('id')
-                ->value('id');
-
-            if ($fallbackCensusId) {
-                DB::table('holehouse')
-                    ->where('census_id', $id)
-                    ->update([
-                        'census_id' => $fallbackCensusId,
-                        'updated_at' => now(),
-                    ]);
+            $houseIds = DB::table('holehouse')->where('census_id', $id)->pluck('id')->all();
+            if (! empty($houseIds)) {
+                DB::table('family')->whereIn('holehouse_id', $houseIds)->delete();
+                DB::table('holehouse')->whereIn('id', $houseIds)->delete();
             }
 
             $deleted = DB::table('census')->where('id', $id)

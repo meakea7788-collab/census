@@ -7,8 +7,8 @@
     <div class="d-flex justify-content-between align-items-center mb-3">
         <h1 class="h3 mb-0">{{ __('Hole House Details') }}</h1>
         <div class="d-flex gap-2">
-            <a href="{{ route('family.create', ['holehouse_id' => $holeHouse->id]) }}" class="btn btn-success">{{ __('Add family member') }}</a>
-            <a href="{{ route('hole_houses.index') }}" class="btn btn-outline-secondary">{{ __('Back') }}</a>
+            <a href="{{ route('family.create', array_filter(['holehouse_id' => $holeHouse->id, 'year_id' => $holeHouse->census?->year_id])) }}" class="btn btn-success">{{ __('Add family member') }}</a>
+            <a href="{{ route('hole_houses.index', array_filter(['year_id' => $holeHouse->census?->year_id])) }}" class="btn btn-outline-secondary">{{ __('Back') }}</a>
         </div>
     </div>
 
@@ -43,9 +43,19 @@
         </div>
     </div>
 
+    @php
+        $totalMembers = $holeHouse->families->count();
+        $femaleMembers = $holeHouse->families->filter(
+            fn ($m) => in_array(mb_strtolower(trim((string) $m->gender)), ['ស្រី', 'female', 'f'], true)
+        )->count();
+    @endphp
+
     <div class="d-flex justify-content-between align-items-center mt-4 mb-3">
         <h2 class="h4 mb-0">{{ __('Family members') }}</h2>
-        <span class="badge text-bg-secondary">{{ $holeHouse->families->count() }}</span>
+        <span class="badge bg-light text-dark border px-3 py-2 fs-6 fw-normal d-inline-flex align-items-center gap-1" title="{{ __('Total / Female') }}">
+            <span class="text-secondary small">{{ __('Total / Female') }}:</span>
+            <strong class="text-dark">{{ $totalMembers }}</strong>/<strong class="text-danger">{{ $femaleMembers }}</strong>
+        </span>
     </div>
 
     <div class="card border-0 shadow-sm">
@@ -57,6 +67,7 @@
                         <th scope="col">{{ __('Family name') }}</th>
                         <th scope="col">{{ __('Gender') }}</th>
                         <th scope="col">{{ __('Date of birth') }}</th>
+                        <th scope="col">{{ __('Age') }}</th>
                         <th scope="col">{{ __('Relationship') }}</th>
                         <th scope="col">{{ __('Job') }}</th>
                         <th scope="col">{{ __('Status') }}</th>
@@ -70,6 +81,7 @@
                             <td class="fw-semibold">{{ $familyMember->family_name }}</td>
                             <td>{{ $familyMember->gender }}</td>
                             <td>{{ $familyMember->date_of_birth }}</td>
+                            <td>{{ $familyMember->age !== null ? $familyMember->age . ' ' . __('yrs') : '—' }}</td>
                             <td>{{ $familyMember->relationship }}</td>
                             <td>{{ $familyMember->job }}</td>
                             <td>
@@ -110,7 +122,7 @@
                         </tr>
                     @empty
                         <tr>
-                            <td colspan="8" class="text-center py-4">{{ __('No family members have been added to this house yet.') }}</td>
+                            <td colspan="9" class="text-center py-4">{{ __('No family members have been added to this house yet.') }}</td>
                         </tr>
                     @endforelse
                 </tbody>

@@ -51,7 +51,7 @@
                         name="email"
                         type="email"
                         required
-                        value="{{ old('email') }}"
+                        value="{{ old('email', $rememberedEmail ?? Cookie::get('remembered_email', '')) }}"
                         class="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-slate-800 placeholder-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-200"
                         placeholder="name@example.com"
                     >
@@ -69,23 +69,23 @@
                     >
                 </div>
 
-                <div class="flex items-center justify-between text-sm">
-                    <label class="flex items-center gap-2 text-slate-600">
-                        <input type="checkbox" name="remember" class="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500">
-                        {{ __('Remember me') }}
+                <div class="flex items-center text-sm">
+                    <label for="remember" class="flex items-center gap-2 text-slate-600 cursor-pointer select-none">
+                        <input
+                            id="remember"
+                            type="checkbox"
+                            name="remember"
+                            class="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                            @checked(old('remember') || !empty($rememberedEmail) || Cookie::has('remembered_email'))
+                        >
+                        <span>{{ __('Remember me') }}</span>
                     </label>
-                    <a href="#" class="font-medium text-indigo-600 hover:text-indigo-500">{{ __('Forgot password?') }}</a>
                 </div>
 
                 <button type="submit" class="w-full rounded-xl bg-indigo-600 px-4 py-3 font-semibold text-white transition hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-200">
                     {{ __('Sign in') }}
                 </button>
             </form>
-
-            <p class="text-center text-sm text-slate-500">
-                {{ __('Don’t have an account?') }}
-                <a href="#" class="font-medium text-indigo-600 hover:text-indigo-500">{{ __('Create one') }}</a>
-            </p>
         </div>
         <div class="hidden lg:flex items-center justify-center" role="img" aria-label="Census community illustration">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 480" class="w-full max-w-xl" fill="none">
@@ -135,5 +135,31 @@
             </svg>
         </div>
         </main>
+
+        <script>
+            document.addEventListener('DOMContentLoaded', function () {
+                const emailInput = document.getElementById('email');
+                const rememberCheckbox = document.getElementById('remember');
+                const form = emailInput ? emailInput.closest('form') : null;
+
+                if (emailInput && rememberCheckbox) {
+                    const savedEmail = localStorage.getItem('census_saved_email');
+                    if (savedEmail && !emailInput.value) {
+                        emailInput.value = savedEmail;
+                        rememberCheckbox.checked = true;
+                    }
+                }
+
+                if (form) {
+                    form.addEventListener('submit', function () {
+                        if (rememberCheckbox && rememberCheckbox.checked && emailInput && emailInput.value) {
+                            localStorage.setItem('census_saved_email', emailInput.value);
+                        } else {
+                            localStorage.removeItem('census_saved_email');
+                        }
+                    });
+                }
+            });
+        </script>
     </body>
 </html>
